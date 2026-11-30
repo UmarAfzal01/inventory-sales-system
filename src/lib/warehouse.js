@@ -1152,11 +1152,10 @@ export async function readProducts({
         totalInventory: a.totalInventory + p.stock,
         stockCostValue: a.stockCostValue + (p.costValue ?? 0),
         stockSaleValue: a.stockSaleValue + (p.saleValue ?? 0),
-        negativeStock:
-          a.negativeStock + (Object.values(p.branchStock).some((q) => q < 0) ? 1 : 0),
-        // Zero somewhere = not stocked at every covered branch, the same
-        // definition levels 1 and 2 use.
-        zeroStock: a.zeroStock + (inCatalogue && stocked < branchesCovered ? 1 : 0),
+        // Both stock counts are per branch entry, the definition levels 1 and 2
+        // use: a product negative at three branches counts three times.
+        negativeStock: a.negativeStock + Object.values(p.branchStock).filter((q) => q < 0).length,
+        zeroStock: a.zeroStock + (inCatalogue ? Math.max(0, branchesCovered - stocked) : 0),
         // In stock, sold nothing over the range.
         zeroSales: a.zeroSales + (p.stock > 0 && p.sale === 0 ? 1 : 0),
       };
@@ -1270,6 +1269,48 @@ export async function readProducts({
  * The resolved stock date is returned so the UI can state which snapshot the
  * stock figures came from rather than implying they match the sales range.
  */
+/**
+ * $group for stock_cube / subcategory_stock_cube rows of one date.
+ *
+ * Negative and zero stock are counted per BRANCH ENTRY: a product negative at
+ * three branches counts three times. That makes "All Branches" equal the sum
+ * of the per-branch figures in the sidebar. The cube's ALL row cannot give
+ * that, because it records each product once, so those two counts are summed
+ * from the per-branch rows instead.
+ *
+ * Product count, quantity and value still come from the totals row
+ * (`totalsBranch`: ALL, or the one selected branch), where a product is counted
+ * once. For a single branch both conditions select the same row.
+ */
+function stockCubeGroup({ groupField, totalsBranch, includeValuation }) {
+  const fromTotals = (expr) => ({ $sum: { $cond: [{ $eq: ["$branch", totalsBranch] }, expr, 0] } });
+  const fromBranches = (expr) => ({ $sum: { $cond: [{ $ne: ["$branch", ALL] }, expr, 0] } });
+  return {
+    _id: groupField,
+    productCount: fromTotals("$productCount"),
+    totalInventory: fromTotals("$totalQty"),
+    negativeStockCount: fromBranches({ $ifNull: ["$negativeStockCount", 0] }),
+    zeroStockCount: fromBranches({ $ifNull: ["$zeroStockCount", 0] }),
+    ...(includeValuation
+      ? {
+          costValue: fromTotals({ $ifNull: ["$costValue", 0] }),
+          saleValue: fromTotals({ $ifNull: ["$saleValue", 0] }),
+          // Valuation cannot be reconstructed for a snapshot taken before this
+          // feature shipped: inventory_state holds only the current count, so
+          // historical per-product prices are simply gone. The cube's totalQty
+          // survives, which is exactly the trap — summing a missing costValue
+          // yields a confident Rs 0 for a date that really holds millions.
+          //
+          // Tested for a value rather than for the field's presence: a sheet
+          // missing its SALE RATE column parses to 0, not null, so a presence
+          // check would pass and report Rs 0 against real stock. Nothing priced
+          // anywhere means not known, not nothing.
+          valuedRows: fromTotals({ $cond: [{ $gt: ["$saleValue", 0] }, 1, 0] }),
+        }
+      : {}),
+  };
+}
+
 export async function readDashboard({
   branch = ALL,
   type = ALL,
@@ -1335,8 +1376,12 @@ export async function readDashboard({
   // not double-counted across branches. That row is only usable when the view
   // really is every branch — a user restricted to a subset must be counted from
   // inventory_state instead, which is what `useStateForStock` below selects.
+  //
+  // Every branch's rows are read alongside it: negative and zero stock are
+  // counted per branch entry, not per product (see stockCubeGroup).
+  const totalsBranch = branchIn === null ? ALL : branchIn[0];
   const stockMatch = stockDate
-    ? { date: stockDate, branch: branchIn === null ? ALL : branchIn[0] }
+    ? { date: stockDate, ...(branchIn === null ? {} : { branch: totalsBranch }) }
     : { _id: null };
   if (type !== ALL) stockMatch.type = type;
   if (sellingStatus !== ALL) stockMatch.sellingStatus = sellingStatus;
@@ -1353,11 +1398,11 @@ export async function readDashboard({
   // filtered, the matching barcodes are resolved first and applied as an $in —
   // otherwise a drill-down would silently ignore filters the user had set at the
   // level above, and show more than they asked for.
-  // How many branches the snapshot covered. Zero stock at "All branches" means
-  // a product is missing a reading at at least one of them.
-  // "Stocked everywhere" is measured against the branches this user can see. A
-  // user scoped to two branches must not have a product counted as zero-stock
-  // because it is absent from a third they are not allowed to look at.
+  // How many branches the snapshot covered. Zero stock at "All branches" counts
+  // every (product, branch) pair with no reading.
+  // Measured against the branches this user can see. A user scoped to two
+  // branches must not have zero-stock entries counted for a third they are not
+  // allowed to look at.
   const coveredBranches =
     (await database.collection(COL.COVERAGE).distinct("branch")).length || BRANCH_CODES.length;
   const branchCount = branchIn === null ? coveredBranches : branchIn.length;
@@ -1461,7 +1506,7 @@ export async function readDashboard({
   const stockKnown = stockSource !== "none";
   const noStock = noMatches || !stockKnown;
 
-  const subStockMatch = { date: stockDate, branch: branchIn === null ? ALL : branchIn?.[0] };
+  const subStockMatch = { date: stockDate, ...(branchIn === null ? {} : { branch: totalsBranch }) };
   if (categoryCond !== undefined) subStockMatch.category = categoryCond;
   if (type !== ALL) subStockMatch.type = type;
   if (sellingStatus !== ALL) subStockMatch.sellingStatus = sellingStatus;
@@ -1513,24 +1558,9 @@ export async function readDashboard({
           .collection(COL.SUB_STOCK_CUBE)
           .aggregate([
             { $match: subStockMatch },
-            {
-              // Same shape the first-level cube returns, so the merge below
-              // treats both identically — only the state path differs.
-              $group: {
-                _id: "$subCategory",
-                productCount: { $sum: "$productCount" },
-                totalInventory: { $sum: "$totalQty" },
-                negativeStockCount: { $sum: "$negativeStockCount" },
-                zeroStockCount: { $sum: "$zeroStockCount" },
-                ...(includeValuation
-                  ? {
-                      costValue: { $sum: { $ifNull: ["$costValue", 0] } },
-                      saleValue: { $sum: { $ifNull: ["$saleValue", 0] } },
-                      valuedRows: { $sum: { $cond: [{ $gt: ["$saleValue", 0] }, 1, 0] } },
-                    }
-                  : {}),
-              },
-            },
+            // Same shape the first-level cube returns, so the merge below
+            // treats both identically — only the state path differs.
+            { $group: stockCubeGroup({ groupField: "$subCategory", totalsBranch, includeValuation }) },
           ])
           .toArray()
       : stockSource === "state"
@@ -1546,7 +1576,9 @@ export async function readDashboard({
                 _id: { sub: stockGroupField, barcode: "$barcode" },
                 qty: { $sum: "$qty" },
                 branchesWithStock: { $sum: 1 },
-                neg: { $max: { $cond: [{ $lt: ["$qty", 0] }, 1, 0] } },
+                // Branches where it is negative, not a yes/no: negative stock
+                // counts branch entries, matching the per-branch sidebar.
+                neg: { $sum: { $cond: [{ $lt: ["$qty", 0] }, 1, 0] } },
                 // Per branch row, before the branches collapse: a product held
                 // +50 at one branch and -10 at another is worth 50, not 40.
                 ...(includeValuation
@@ -1592,12 +1624,9 @@ export async function readDashboard({
                       valuedRows: { $sum: "$valuedRows" },
                     }
                   : {}),
-                // "Stocked everywhere" — needed because zero stock means zero at
-                // ANY branch, which is the definition level 1 uses. Counting
-                // products with no stock at all instead reported far fewer.
-                stockedEverywhere: {
-                  $sum: { $cond: [{ $gte: ["$branchesWithStock", branchCount] }, 1, 0] },
-                },
+                // Non-zero (product, branch) readings. inventory_state holds no
+                // row for a zero, so zero entries = products x branches - this.
+                stockedEntries: { $sum: "$branchesWithStock" },
                 negativeStockCount: { $sum: "$neg" },
               },
             },
@@ -1607,35 +1636,7 @@ export async function readDashboard({
           .collection(COL.STOCK_CUBE)
           .aggregate([
             { $match: stockMatch },
-            {
-              $group: {
-                _id: "$category",
-                productCount: { $sum: "$productCount" },
-                totalInventory: { $sum: "$totalQty" },
-                negativeStockCount: { $sum: "$negativeStockCount" },
-                zeroStockCount: { $sum: "$zeroStockCount" },
-                ...(includeValuation
-                  ? {
-                      costValue: { $sum: { $ifNull: ["$costValue", 0] } },
-                      saleValue: { $sum: { $ifNull: ["$saleValue", 0] } },
-                    }
-                  : {}),
-                // Valuation cannot be reconstructed for a snapshot taken before
-                // this feature shipped: inventory_state holds only the current
-                // count, so historical per-product prices are simply gone. The
-                // cube's totalQty survives, which is exactly the trap — summing
-                // a missing costValue yields a confident Rs 0 for a date that
-                // really holds millions.
-                //
-                // Tested for a value rather than for the field's presence: a
-                // sheet missing its SALE RATE column parses to 0, not null, so
-                // a presence check would pass and report Rs 0 against real
-                // stock. Nothing priced anywhere means not known, not nothing.
-                ...(includeValuation
-                  ? { valuedRows: { $sum: { $cond: [{ $gt: ["$saleValue", 0] }, 1, 0] } } }
-                  : {}),
-              },
-            },
+            { $group: stockCubeGroup({ groupField: "$category", totalsBranch, includeValuation }) },
           ])
           .toArray(),
     noMatches
@@ -1710,13 +1711,13 @@ export async function readDashboard({
     // as a null product count the moment any scope was applied.
     if (stockSource === "state") {
       const total = subProductCounts.get(s._id ?? "") ?? s.withStock ?? 0;
-      // Zero somewhere = not stocked at every covered branch. For a single
-      // branch that reduces to "has no reading here", which is the same thing.
-      const fullyStocked = branch === ALL ? (s.stockedEverywhere ?? 0) : (s.withStock ?? 0);
+      // Zero stock counts branch entries, like negative stock: each (product,
+      // branch) with no reading. For a single branch that reduces to "products
+      // with no reading here".
       t.productCount = total;
       t.totalInventory = s.totalInventory;
       t.negativeStockCount = s.negativeStockCount;
-      t.zeroStockCount = Math.max(0, total - fullyStocked);
+      t.zeroStockCount = Math.max(0, total * branchCount - (s.stockedEntries ?? 0));
     } else {
       t.productCount = s.productCount;
       t.totalInventory = s.totalInventory;
@@ -1737,7 +1738,7 @@ export async function readDashboard({
       const t = slot(sub);
       if (t.productCount === 0) {
         t.productCount = total;
-        t.zeroStockCount = total;
+        t.zeroStockCount = total * branchCount;
       }
     }
   }
